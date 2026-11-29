@@ -446,8 +446,8 @@ class Board:
         action = winui.focus_process(session.pid, session.key)
         if action == "raised":
             self._note(i18n.t("note_raised", name=name))
-        elif action == "back":
-            self._note(i18n.t("note_back"))
+        elif action == "hidden":
+            self._note(i18n.t("note_hidden", name=name))
         elif action == "tab":
             self._note(i18n.t("note_tab", name=name))
         else:

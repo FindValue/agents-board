@@ -148,7 +148,11 @@ class SegmentStream:
             self.turn_failure = ""
             self.turn_stats = ""
             self.retry = None
-            self.active_turns.add(turn_id)
+            # Forks (memory/skill-evolution) run their own turns alongside the user's
+            # and are marked is_subagent; they must not keep the card in "model" after
+            # the real turn has finished. Their own turn.finished is a no-op for us.
+            if not data.get("is_subagent"):
+                self.active_turns.add(turn_id)
         elif kind == "model.request.started":
             self.request = (int(data.get("request_index") or 1), ts)
         elif kind == "model.response.completed":
@@ -283,7 +287,10 @@ class SegmentStream:
             index, started = self.request
             extra = i18n.t("detail_retry", a=self.retry[0], b=self.retry[1]) if self.retry else ""
             return "model", i18n.t("detail_model_request", n=index, extra=extra, age=fmt_age(now - started))
-        if self.hooks:
+        # hook.started / hook.finished do not pair up 1:1, and post-turn hooks keep
+        # firing after turn.finished resets the counter. Outside a real turn those are
+        # lifecycle hooks, not work in progress, so never let them outrank idle.
+        if self.hooks and self.in_turn:
             return "hook", i18n.t("detail_hooks", n=self.hooks)
         if self.turn_failure:
             return "error", clip(self.turn_failure, 44)

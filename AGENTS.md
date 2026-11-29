@@ -98,6 +98,13 @@ UI 不认识任何 CLI 特有的字段；适配器不认识 tkinter。
   于是 `derive()` 落到 `turn_stats` 把还在请求中的会话显示成「空闲待输入」。`active_turns` 按 `turn_id` 记，
   `in_turn = bool(active_turns)`，别退回单标记；桌面版日志里也没有 `model.request.started`，
   模型请求阶段只有 `loop.iteration.started` / `loop.iteration.finished`，靠 `in_turn` 覆盖安静期。
+  但 `active_turns` 只能收**用户回合**：`turn.started` 带 `data.is_subagent: true` 的是 `memory-fork` /
+  `skill-evolution-fork` 这些后台 fork，它们也有自己的 `turn_id` 和 `turn.finished`，却没有
+  `input.prompt.received`。照单全收会让用户回合已 `turn.finished` 后卡片还挂在「请求模型中」
+  直到 fork 跑完（实测 2 分钟）。用 `is_subagent` 把它们挡在 `active_turns` 外，它们的 finish
+  自然变成 no-op。`hook.started`/`hook.finished` 同样不成对（实测 923 vs 918），回合结束后的
+  SessionEnd 钩子还会在 `turn.finished` 清零后继续加计数，让待输入状态显示「运行钩子」；
+  `hook` 状态必须再过 `in_turn` 这道闸，别让它盖过 `idle`。
 - **VS Code 会话的身份不能从 events 日志里取**：`~/.copilot/session-state/<id>/events.jsonl` 动辄几十 MB，
   尾部窗口永远读不到头部，cwd / 标题 / 起始时间只能来自同目录的 `workspace.yaml`。
   存活看 `inuse.<pid>.lock` 的文件名 PID —— 进程退出后锁文件不会清理，残留必须过 `Liveness` 才算数；
@@ -158,6 +165,10 @@ UI 不认识任何 CLI 特有的字段；适配器不认识 tkinter。
   用新鲜度会把结束的子代理一直算成活跃，状态卡在「子代理运行中」下不来（用户报过这个）；父会话才需要新鲜度覆盖空闲间隙，子代理没有「开着等输入」的空档。
 - **opencode 库里没有任何 pid**，控制台标题又恒为 `'OpenCode'`（改名的是 tab，不是控制台），
   所以只能拿 `pid.cwd_of(candidate)`（读 PEB）等于 `session_v2.directory` 来认窗口；`opencode serve` 没有控制台，天然被排除。
+   **TUI 进程往往只「间接」持有控制台**：它在 Windows Terminal 的 pseudoconsole 里被 shell 拉起，`AttachConsole(tui_pid)`
+   对 TUI 进程本身返回 0（即使它活着且在某个 tab 里跑），只有它的某个**祖先进程**（拉起它的 powershell/cmd）才真正持有控制台。
+   所以认窗口要用 `pid.console_owner(pid)`——先试 `console_of(pid)`，拿不到就沿 `processes()` 父链往上找第一个能 attach 的祖先。
+   直接用 `console_of(pid)` 会让所有 opencode 会话 `pid=0`、卡片点不动（用户报过「点击面板没有切换到当前会话」）。
   `AttachConsole` 只在**无控制台**的进程里成功：HUD（pythonw）正常，`python board.py --once` 在终端里跑会全部退化 `pid=0`，
   那是预期行为，别用 `--once` 验证点击链路。授权请求不落库，`awaiting` 只能靠"pending 的 tool part 卡住超过 6s"推断，
   阈值是为了不在正常的 pending→running 毫秒级抖动上闪红；回合结束等下一条输入是 `idle`（绿），不是 `awaiting`。
@@ -172,20 +183,21 @@ UI 不认识任何 CLI 特有的字段；适配器不认识 tkinter。
 - **所有像素常量都是"设计像素"**，进 Tk 之前必须过 `winui.px()`，从 Tk 读回来（位置、尺寸、屏幕宽高）用 `winui.device()`；
   `geometry.json`/`config.json` 里存的也是设计像素。canvas 的 `width/height` 选项是请求尺寸，改它等于改布局，缩放要用 `place`。
 - **点卡片切窗口以控制台为准，父链只是兜底**：`qoderclicn-*.exe`、`copilot-runtime.exe` 自己不拥有窗口（按 pid 匹配 `EnumWindows` 一个都没有）。
-  先 `pid.console_of(pid)` 拿控制台桩窗口（`PseudoConsoleWindow`，0×0 无标题，**本身绝不能当目标**），它的 `GetParent()` 才是
+  先 `pid.console_owner(pid)` 拿控制台桩窗口（`PseudoConsoleWindow`，0×0 无标题，**本身绝不能当目标**），它的 `GetParent()` 才是
   `CASCADIA_HOSTING_WINDOW_CLASS`，且必须回到 `_app_windows()` 的结果里核对一遍再用。
   反过来按父链找会踩坑：同一个会话里的 shell 可以另外拥有**别人的**控制台窗口（实测 `cmd.exe - opencode upgrade` 那种），
   链上 pid 一撞就命中错窗口，窗口标题变成那条命令行，于是活跃 tab 的卡片也被误判成"显示的是别的标签页"。
   没有控制台的会话（VS Code 宿主）才走父链；链走到 `explorer.exe` 会命中桌面，所以必须按窗口类名过滤。
   两种都找不到（如 `start` 分离的会话、进程已退出）—— 蜂鸣 + 提示就是正确结局。
 - **HUD 不是前台进程，`SetForegroundWindow` 会被系统拒绝**（只闪任务栏图标）：先 `AttachThreadInput` 到当前前台线程再调。
-- **点卡片时前台窗口已经是 HUD 自己**（Tk 会激活无边框窗口），所以"当前在看哪个窗口"不能问 `GetForegroundWindow`：
+- **卡片是「显示/隐藏」开关**（用户报：点一下切过去，再点一下要能藏起来）：`focus_process` 里
+  `hwnd == _active_window()` 就 `_SW_MINIMIZE` 把它收起、焦点还给 `_window_behind`，否则 `_set_foreground` 拉起到前面。
+  判断依据是「用户正看着这个窗口」而不是「上次是不是拉起的」，两次点击之间窗口被其他方式聚焦过也不影响。
+- **点卡片时前台窗口已经是 HUD 自己**（Tk 会激活无边框窗口），所以当前在看哪个窗口不能问 `GetForegroundWindow`：
   `_animate` 每帧 `winui.track_foreground()` 记录最近 8 个非 HUD 前台窗口，`_active_window()` 才是判断依据；
-  回退目标 `back` 在拉起时从历史里取（此时新窗口还没进历史）。二次点击同一会话 = 回到 `back`，原本最小化的窗口重新最小化。
-  即使 `_active_window()` 已经是目标，也**照样要 `_set_foreground`** —— 早退会让"HUD 抢走激活"那种情况点不动（就是用户报的 bug）。
-- **`_jump` 按 session key 记，不是按 hwnd**：两个会话共用一个终端窗口时，按 hwnd 记会让第二张卡片变成"回退"而不是"拉起"。
-  一跳即止，不做栈。Windows Terminal 一个窗口只有一个 HWND，标签页没有可寻址句柄，所以**不切 tab**，
-  只用 `pid.console_of(pid)` 的标题（`AttachConsole` 要无控制台的调用方，pythonw 正好符合；控制台没人改名时它返回可执行文件路径，
+  拉起的目标此刻还没进历史，所以第一下 `_active_window()` 仍取用户来的那个窗口，不会误判成「已在看它」。
+- **Windows Terminal 一个窗口只有一个 HWND**，标签页没有可寻址句柄，所以**不切 tab**，
+  只用 `pid.console_owner(pid)` 的标题（`AttachConsole` 要无控制台的调用方，pythonw 正好符合；控制台没人改名时它返回可执行文件路径，
   含 `\\` 就当空）和窗口标题比 —— 窗口标题只等于**当前激活那个 tab** 的标题，包含即算对上了（终端可能追加自己的后缀）。
 - **点击反馈要在底栏驻留**（`_note` + `FOOTER_HOLD`）：`_render` 每 1.5s 覆盖底栏，直接 `configure` 的消息根本读不到。
 - Tk 画布图元（oval/line/polygon）没有抗锯齿：圆形状态点靠 `mix()` 叠两圈中间色近似 AA，缩放把手改用点阵方块。

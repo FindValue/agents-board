@@ -53,7 +53,7 @@
   "menu_language": "Language",
   "lang_auto": "Auto (system)",
   "note_raised": "Switched to {name}",
-  "note_back": "Back to the previous window",
+  "note_hidden": "Hidden {name}",
   "note_tab": "{name}: window raised, but it is showing a different tab",
   "note_no_window": "{name}: window not found (detached terminal?)",
   "note_copied": "Copied {path}",

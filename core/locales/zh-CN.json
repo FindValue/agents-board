@@ -53,7 +53,7 @@
   "menu_language": "语言",
   "lang_auto": "自动（跟随系统）",
   "note_raised": "已切到 {name}",
-  "note_back": "已切回上一个窗口",
+  "note_hidden": "已隐藏 {name}",
   "note_tab": "{name}：窗口已置前，但它显示的是别的标签页",
   "note_no_window": "{name}: 找不到它的窗口（终端已分离？）",
   "note_copied": "已复制 {path}",

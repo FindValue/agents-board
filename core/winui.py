@@ -15,7 +15,7 @@ import ctypes.wintypes as wt
 import sys
 import tkinter as tk
 
-from core.pid import console_of, processes
+from core.pid import console_owner, processes
 
 _CORNER_ATTRIBUTE = 33
 _CORNER_ROUND = 2
@@ -99,8 +99,6 @@ def _toplevel_hwnd(win: tk.Misc) -> int:
 
 # Windows the user was actually working in, oldest first, our own HUD excluded.
 _foreground: list[int] = []
-# The jump we performed last: (session key, raised window, where to go back, was it minimised).
-_jump: tuple[str, int, int, bool] | None = None
 
 
 def track_foreground(win: tk.Misc) -> None:
@@ -122,32 +120,34 @@ def track_foreground(win: tk.Misc) -> None:
 
 
 def focus_process(pid: int, key: str) -> str:
-    """Raise the window hosting `pid`; a second click on the same session goes back.
+    """Raise the window hosting `pid`; a click while it is already active hides it again.
 
-    Returns "" (nothing to raise), "raised", "back" or "tab" (its window came up, but
+    Returns "" (nothing to raise), "raised", "hidden", or "tab" (its window came up, but
     the terminal is showing one of its other tabs — a tab has no addressable handle).
     """
     if sys.platform != "win32" or pid <= 0:
         return ""
     user32 = ctypes.windll.user32
-    console, title = console_of(pid)
+    console, title = console_owner(pid)
     hwnd = _host_window(pid, console)
     if not hwnd:
         return ""
-    global _jump
-    last_key, raised, back, was_iconic = _jump or ("", 0, 0, False)
-    if key == last_key and _active_window() == hwnd and user32.IsWindow(back):
-        _jump = None
-        if was_iconic:
-            user32.ShowWindow(raised, _SW_MINIMIZE)
-        _set_foreground(back)
-        return "back"
+    # A card is a toggle: clicking the window that is already in front of the user hides
+    # it (minimised, focus falls back to whatever was behind); clicking any other card
+    # raises that window. Keying on "is it the window the user is looking at" rather than
+    # "did we raise it last click" keeps the hide reliable even if the window got focused
+    # some other way between the two clicks.
+    if hwnd == _active_window():
+        user32.ShowWindow(hwnd, _SW_MINIMIZE)
+        behind = _window_behind(hwnd)
+        if behind:
+            _set_foreground(behind)
+        return "hidden"
     iconic = bool(user32.IsIconic(hwnd))
     if iconic:
         user32.ShowWindow(hwnd, _SW_RESTORE)
     if not _set_foreground(hwnd):
         return ""
-    _jump = (key, hwnd, _window_behind(hwnd), iconic)
     # The window is only ever titled after its active tab, plus whatever the terminal adds.
     return "raised" if not title or title in _window_title(hwnd) else "tab"
 

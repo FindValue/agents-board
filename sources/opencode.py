@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 import config
 from core import i18n
 from core.fs import homes, project_name
-from core.pid import console_of, cwd_of, processes
+from core.pid import console_owner, cwd_of, processes
 from core.state import (
     AgentSession,
     clip,
@@ -476,7 +476,7 @@ class OpencodeSource(AgentSource):
         for pid, (name, _) in processes().items():
             if not name.startswith("opencode"):
                 continue
-            console, _title = console_of(pid)
+            console, _title = console_owner(pid)
             # `opencode serve` owns no console, so it can never be the window to raise.
             if not console:
                 continue

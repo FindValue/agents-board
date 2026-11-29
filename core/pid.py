@@ -155,6 +155,34 @@ def console_of(pid: int) -> tuple[int, str]:
     return hwnd, ("" if "\\" in title else title)
 
 
+def console_owner(pid: int) -> tuple[int, str]:
+    """(console window, tab title) of `pid`, walking up its parent chain if needed.
+
+    A TUI launched inside a pseudoconsole (Windows Terminal) holds the console only
+    indirectly: `AttachConsole(pid)` returns 0 for the TUI process itself even though it is
+    alive and visibly running in a tab, while an ancestor (the shell that spawned it) owns
+    the real console. Attach to the nearest such ancestor so the host window can still be
+    resolved. (0, "") when neither the process nor any ancestor owns one.
+    """
+    if sys.platform != "win32" or pid <= 0:
+        return 0, ""
+    result = console_of(pid)
+    if result[0]:
+        return result
+    parent = processes()
+    seen: list[int] = []
+    current = pid
+    while current and current not in seen:
+        seen.append(current)
+        current = parent.get(current, ("", 0))[1]
+        if current <= 0:
+            break
+        result = console_of(current)
+        if result[0]:
+            return result
+    return 0, ""
+
+
 def cwd_of(pid: int) -> str:
     """The process's current directory, read out of its PEB; "" when unreadable.
 
