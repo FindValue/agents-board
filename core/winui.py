@@ -255,3 +255,16 @@ def _set_foreground(hwnd: int) -> bool:
     finally:
         if attached:
             user32.AttachThreadInput(mine, target, False)
+
+
+def bring_top(win: tk.Misc) -> bool:
+    """Keep `win` in the very front even after another window is brought to the
+    topmost layer (click-to-focus raises a session's host window)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        hwnd = _toplevel_hwnd(win)
+    except tk.TclError:
+        return False
+    user32 = ctypes.windll.user32
+    return bool(user32.BringWindowToTop(hwnd))

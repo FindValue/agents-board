@@ -32,9 +32,12 @@ def homes(config_key: str, env_vars: tuple[str, ...], defaults: tuple[str, ...],
     found, seen = [], set()
     for path in candidates:
         full = os.path.abspath(os.path.expanduser(path))
-        if full in seen:
+        # Dedup case-insensitively on Windows: $COPILOT_HOME and ~/.copilot can differ
+        # only by drive-letter case, yet abspath keeps both spellings.
+        key = os.path.normcase(full)
+        if key in seen:
             continue
-        seen.add(full)
+        seen.add(key)
         if os.path.exists(os.path.join(full, marker)):
             found.append(full)
     return found

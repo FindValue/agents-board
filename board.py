@@ -218,6 +218,7 @@ class Board:
         self._hover = False
         self._locked = False
         self._blink = True
+        self._menu_open = False
         self._scan_ms = 0.0
         self._auto_height = True
         self._held: tuple[str, float] = ("", 0.0)
@@ -383,7 +384,19 @@ class Board:
         self.menu = menu
 
     def _menu_popup(self, event) -> None:
-        self.menu.tk_popup(event.x_root, event.y_root)
+        self._menu_open = True
+        self.root.attributes("-topmost", False)
+        self.root.update_idletasks()
+        try:
+            self.menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._menu_open = False
+            if self.root.winfo_exists():
+                pinned = bool(self.settings["topmost"])
+                self.root.attributes("-topmost", pinned)
+                self.root.update_idletasks()
+                if pinned:
+                    self.root.after_idle(lambda: winui.bring_top(self.root))
 
     def _apply_pin(self) -> None:
         value = self._vars["pin"].get()
@@ -453,6 +466,10 @@ class Board:
         else:
             self.root.bell()
             self._note(i18n.t("note_no_window", name=name))
+        # A session's host window may have been brought to the topmost layer by
+        # click-to-focus; lift the HUD again so it stays in the very front.
+        if not self._menu_open:
+            winui.bring_top(self.root)
 
     def _note(self, text: str) -> None:
         """A click's answer has to outlive the next poll, or it is never readable."""
@@ -563,6 +580,11 @@ class Board:
         finally:
             self._scan_ms = (time.perf_counter() - started) * 1000
         self._render()
+        # topmost only beats non-topmost windows; another window already in the
+        # topmost layer (a session's host window, a terminal) can sit above it.
+        # Bring the HUD to the front on every scan so it stays in the very front.
+        if not self._menu_open:
+            winui.bring_top(self.root)
         self.root.after(int(self.settings["poll_interval_ms"]), self._poll)
 
     # -- rendering -----------------------------------------------------------

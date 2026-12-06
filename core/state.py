@@ -165,6 +165,24 @@ def parse_ts(value) -> float:
         return 0.0
 
 
+def version_tuple(value) -> tuple[int, int, int]:
+    """Dotted version ("2.4.0") to a comparable (major, minor, patch); 0.0.0 if unparseable.
+
+    Comparing versions only makes sense numerically (2.10 > 2.9), so every adapter that
+    branches on a schema/format version has to go through this instead of string equality.
+    Pre-release suffixes ("1.0.116-nightly") keep their leading digits so they still order.
+    """
+    parts: list[int] = []
+    for chunk in str(value or "").split(".")[:3]:
+        digits = ""
+        for ch in chunk.strip():
+            if not ch.isdigit():
+                break
+            digits += ch
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
 def hms(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "--:--"
 

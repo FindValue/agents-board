@@ -38,6 +38,7 @@ from core.state import (
     hms,
     label_for,
     parse_ts,
+    version_tuple,
 )
 from .base import AgentSource
 
@@ -47,6 +48,12 @@ _HOME_DIRS = (".copilot",)
 _STATE_DIR = "session-state"
 _CREDIT_SCAN = 16 * 1024 * 1024
 _CREDIT_STEP = 256 * 1024
+# The newest events.jsonl schema this parser's event vocabulary targets. A log can
+# declare a newer one; the version is then surfaced so a format change is visible.
+_EVENT_SCHEMA = (1, 0, 0)
+# session.start (which carries the versions) is the first line, but a multi-megabyte
+# log is only ever tail-read, so the head is probed once, separately, and cached.
+_HEAD_KB = 64
 
 
 def _read_from(path: str, start: int, size: int) -> bytes | None:
@@ -128,6 +135,8 @@ class EventStream:
         self.errors = 0
         self.prompt = ""
         self.model = ""
+        self.version = ""
+        self.schema = (0, 0, 0)
         self.last_ts = 0.0
         self.turn_failure = ""
         self.turn_stats = ""
@@ -277,6 +286,7 @@ class _State:
     streams: dict[str, EventStream] = field(default_factory=dict)
     sidecars: dict[str, tuple] = field(default_factory=dict)
     credits: dict[str, tuple] = field(default_factory=dict)
+    heads: dict[str, tuple[str, tuple[int, int, int]]] = field(default_factory=dict)
     liveness: Liveness = field(default_factory=Liveness)
 
 
@@ -383,6 +393,44 @@ class VscodeAgentSource(AgentSource):
         st.sidecars[path] = (mtime, values)
         return values
 
+    def _head_info(self, path: str, st: _State) -> tuple[str, tuple[int, int, int]]:
+        """Copilot build and events.jsonl schema, read once from the log head.
+
+        session.start is the first record but the log grows to tens of megabytes and is
+        only tail-read, so the head is probed separately and cached: without it the
+        version is simply unavailable for exactly the long-running sessions that matter.
+        """
+        cached = st.heads.get(path)
+        if cached is not None:
+            return cached
+        info = ("", (0, 0, 0))
+        blob = _read_from(path, 0, _HEAD_KB * 1024)
+        if blob:
+            for raw in blob.split(b"\n"):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    record = json.loads(raw.decode("utf-8", "replace"))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "session.start":
+                    continue
+                data = record.get("data") if isinstance(record.get("data"), dict) else {}
+                info = (
+                    str(data.get("copilotVersion") or ""),
+                    version_tuple(data.get("version")),
+                )
+                break
+        if len(st.heads) > 200:
+            st.heads.clear()
+        # A negative result is not cached: the first line may still be half-written when
+        # the probe runs, and re-reading 64KB per round for the rare log that never
+        # declares session.start is cheaper than losing the version for the whole run.
+        if info:
+            st.heads[path] = info
+        return info
+
     # -- per session ---------------------------------------------------------
 
     def _credits(self, session: Session, st: _State) -> float:
@@ -410,8 +458,13 @@ class VscodeAgentSource(AgentSource):
     def _usage(self, stream: EventStream, session: Session, st: _State) -> str:
         credits = self._credits(session, st)
         context = stream.context_pct()
+        build = ".".join(str(n) for n in version_tuple(stream.version)) if stream.version else ""
+        newer_format = stream.schema > _EVENT_SCHEMA
+        schema = ".".join(str(n) for n in stream.schema)
         return " · ".join(
             p for p in (
+                i18n.t("usage_version", n=build) if build else "",
+                i18n.t("usage_schema", n=schema) if newer_format else "",
                 i18n.t("usage_credits", n=f"{credits:g}") if credits else "",
                 i18n.t("usage_context", n=context) if context else "",
             ) if p
@@ -427,6 +480,11 @@ class VscodeAgentSource(AgentSource):
         if stream is None:
             stream = EventStream()
             st.streams[session.key] = stream
+        version, schema = self._head_info(session.path, st)
+        if version:
+            stream.version = version
+        if schema != (0, 0, 0):
+            stream.schema = schema
 
         window = tail_bytes
         if tailer.at_start and session.size <= int(config.settings["full_read_kb"]) * 1024:
@@ -444,7 +502,7 @@ class VscodeAgentSource(AgentSource):
         return AgentSession(
             source=self.id,
             key=session.key,
-            project=project_name(session.cwd, i18n.t("fallback_project", key=session.key[:8])),
+            project=project_name(session.cwd, i18n.t("fallback_project", id=session.key[:8])),
             cwd=session.cwd,
             pid=session.pid,
             alive=session.alive,

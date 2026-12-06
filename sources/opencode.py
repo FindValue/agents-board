@@ -36,6 +36,7 @@ from core.state import (
     fmt_tokens,
     hms,
     label_for,
+    version_tuple,
 )
 from .base import AgentSource
 
@@ -110,14 +111,6 @@ def _intact(path: str) -> bool:
         return os.path.getsize(path) >= 4096
     except OSError:
         return False
-
-
-def _version(value) -> tuple[int, ...]:
-    try:
-        parts = tuple(int(x) for x in str(value or "").split(".")[:3])
-    except ValueError:
-        return (0, 0, 0)
-    return parts + (0,) * (3 - len(parts))
 
 
 @dataclass
@@ -519,7 +512,7 @@ class OpencodeSource(AgentSource):
         # 2.3.2 wrote to both — merge by part id with the table winning. A part is also
         # rewritten after its message row is finalized, so refresh records we already
         # read; feed() compares part statuses so the tool/error counters do not double.
-        new_layout = _version(row["version"]) >= _PART_TABLE_VERSION
+        new_layout = version_tuple(row["version"]) >= _PART_TABLE_VERSION
         for seq, parts in tool_parts.items():
             old = fold.records.get(seq)
             if old is None:

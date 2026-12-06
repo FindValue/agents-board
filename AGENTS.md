@@ -69,6 +69,11 @@ UI 不认识任何 CLI 特有的字段；适配器不认识 tkinter。
 ## 已知坑（改动前先看）
 
 - **Windows 上绝不能用 `os.kill(pid, 0)` 判存活**：CPython 对非 CTRL 信号会调 `TerminateProcess`，会杀掉被监视的 CLI。走 `core/pid.is_alive`。
+- **`fs.homes` 的去重必须用 `os.path.normcase`**：`$COPILOT_HOME`（`c:\Users\...`）与默认的 `~/.copilot`（`C:\Users\...`）只差盘符大小写，
+  `abspath` 不会统一，直接按字符串判重会把同一个 home 收两次——同一份 `events.jsonl` 被两个 Session 各喂一遍，
+  卡片重复且轮次/工具数翻倍（用户报过「copilot 没适配」其实是重复卡片）。所有适配器共用这个函数，改一处即可。
+- **`i18n.t(key, **kw)` 的第一个位置参数就叫 `key`**，格式化占位符不能再叫 `{key}`：`t("fallback_project", key=...)`
+  会抛 `TypeError: t() got multiple values for argument 'key'`，整个适配器被隔离，该来源的卡片全部消失。占位符用 `{id}` 之类。
 - 段落/转录的 tailer 必须按**文件路径**而非 run key 做清理，否则每轮从头重读整份日志，计数器会成倍翻。
 - **发现阶段的目录列举按目录自身 mtime 缓存**（`_segment_names`）：NTFS 上目录 mtime 只在**增删条目**时移动，
   所以缓存的只是"有哪些文件"，**最新那个文件仍必须每轮 stat** —— 追加写只改文件 mtime/size，而 `age` 闸门和 tailer 都读它们。
@@ -109,6 +114,12 @@ UI 不认识任何 CLI 特有的字段；适配器不认识 tkinter。
   尾部窗口永远读不到头部，cwd / 标题 / 起始时间只能来自同目录的 `workspace.yaml`。
   存活看 `inuse.<pid>.lock` 的文件名 PID —— 进程退出后锁文件不会清理，残留必须过 `Liveness` 才算数；
   同级还有 `.session-operation-locks/` 之类的非会话目录，只因为缺 `events.jsonl` 才被 stat 探步跳过，别改成按名字猜。
+- **Copilot 版本/日志格式只在 events 日志头部**：`session.start`（带 `copilotVersion` 与 schema `version`）是第一条记录，
+  但 `full_read_kb` 只有 8MB（实测有 40MB 的活跃日志），超了就只读尾窗，版本永远取不到。所以 `_head_info` 单独从
+  **文件头读 `_HEAD_KB`（64KB）** 并把结果按路径缓存在 `_State.heads`（实测 41MB 日志 0.3ms、命中缓存 ~0.002ms）；
+  负数结果不缓存，因为探针跑的时候首行可能还没写完。版本解析走 `core.state.version_tuple`（和 opencode 判
+  `session_part` 布局同一把尺子），schema 大于 `_EVENT_SCHEMA` 时在 usage 行挂 `usage_schema` 提示格式变了——
+  别用字符串相等比对版本。
 - Copilot 在 autopilot 下 `permission.requested` 之后几十毫秒就跟着 `permission.completed`（host_policy 代发），
   两轮日志会交错出现；按 `requestId` 配对即可，别把 awaiting 当噪声删掉——真正的授权请求只有 requested 没有 completed。
 - **用量走 `AgentSession.usage`（适配器排好版的一句话），不要加 token 数值字段**：qodercli 的
