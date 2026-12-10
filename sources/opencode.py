@@ -70,8 +70,8 @@ _TURN_COUNT = "SELECT COUNT(*) FROM session_message WHERE session_id=? AND type=
 # input" gap, so a fresh time_updated from a finished child would pin the card on
 # 子代理运行中 long after it is done.
 _BUSY_CHILDREN = (
-    "SELECT parent_id, COUNT(*) AS n FROM session_v2 "
-    "WHERE parent_id IS NOT NULL AND time_suspended IS NOT NULL "
+    "SELECT parent_id, COUNT(*) AS n, MAX(time_updated) AS newest, MAX(time_suspended) AS claim "
+    "FROM session_v2 WHERE parent_id IS NOT NULL AND time_suspended IS NOT NULL "
     "GROUP BY parent_id"
 )
 
@@ -103,6 +103,24 @@ def _alive(now: float, row: sqlite3.Row) -> bool:
         return True
     claim = _ms(row["time_suspended"])
     return bool(claim) and now - claim < config.settings["max_claim_minutes"] * 60
+
+
+def _live_children(now: float, rows: dict[str, sqlite3.Row]) -> dict[str, tuple[int, float]]:
+    """Parent id -> (busy subagent count, newest child write) for parents still working.
+
+    A parent writes nothing once it hands work to subagents, so the children are its
+    liveness: an idle row from the spawning turn plus two live children is still a
+    working session. A leftover claim from an abnormal exit ages out at the same cap
+    `_alive()` applies to a session's own claim.
+    """
+    out = {}
+    for key, row in rows.items():
+        updated = _ms(row["newest"])
+        fresh = now - updated < config.settings["live_minutes"] * 60
+        claimed = now - _ms(row["claim"]) < config.settings["max_claim_minutes"] * 60
+        if fresh or claimed:
+            out[key] = (int(row["n"]), updated)
+    return out
 
 
 def _intact(path: str) -> bool:
@@ -334,12 +352,14 @@ class OpencodeSource(AgentSource):
             return []
         rows = list(conn.execute(_SESSIONS))
         hosts = self._hosts(st, now)
-        windows = self._claim(rows, hosts, now)
-        busy_children = {r["parent_id"]: r["n"] for r in conn.execute(_BUSY_CHILDREN)}
+        children = _live_children(
+            now, {r["parent_id"]: r for r in conn.execute(_BUSY_CHILDREN)}
+        )
+        windows = self._claim(rows, hosts, now, children)
         sessions = []
         for row in rows:
             session = self._snapshot(
-                conn, row, now, st, windows.get(row["id"], 0), busy_children
+                conn, row, now, st, windows.get(row["id"], 0), children
             )
             if session is not None:
                 sessions.append(session)
@@ -349,7 +369,13 @@ class OpencodeSource(AgentSource):
         st.folds = {k: v for k, v in st.folds.items() if k in keys}
         return sessions
 
-    def _claim(self, rows: list[sqlite3.Row], hosts: _Hosts, now: float) -> dict[str, int]:
+    def _claim(
+        self,
+        rows: list[sqlite3.Row],
+        hosts: _Hosts,
+        now: float,
+        children: dict[str, tuple[int, float]],
+    ) -> dict[str, int]:
         """Match each running TUI window to at most one session it may be displaying.
 
         A window is a *best guess* for click-to-focus only: location switches change
@@ -363,8 +389,9 @@ class OpencodeSource(AgentSource):
         free = list(all_pids)
         live = []
         for row in rows:
-            age = now - _ms(row["time_updated"])
-            if not dropped(age, _alive(now, row)):
+            n, child_ts = children.get(row["id"], (0, 0.0))
+            age = now - max(_ms(row["time_updated"]), child_ts)
+            if not dropped(age, _alive(now, row) or bool(n)):
                 live.append((row, _dir_key(row["directory"])))
         for row, directory in live:
             if not free:
@@ -486,10 +513,14 @@ class OpencodeSource(AgentSource):
         now: float,
         st: _State,
         pid: int,
-        busy_children: dict[str, int],
+        children: dict[str, tuple[int, float]],
     ) -> AgentSession | None:
         key = row["id"]
-        updated = _ms(row["time_updated"])
+        # A parent writes nothing once it hands work to subagents, so a live child is
+        # the session's activity: without counting it the card ages into
+        # "已退出/空闲待输入" while the subagent keeps hammering the store.
+        subagents, child_ts = children.get(key, (0, 0.0))
+        updated = max(_ms(row["time_updated"]), child_ts)
         age = now - updated
         # A session is "open" if it has a fresh execution claim (`time_suspended`) OR it
         # wrote anything recently. The claim is cleared at turn end, so an idle TUI
@@ -497,7 +528,7 @@ class OpencodeSource(AgentSource):
         # that gap. An abnormal exit never clears its claim, so `_alive()` caps the
         # claim's age; a closed session then ages out via `dropped()`.
         # Window match (`pid`) is only click-to-focus, never liveness.
-        alive = _alive(now, row)
+        alive = _alive(now, row) or bool(subagents)
         if dropped(age, alive):
             return None
 
@@ -527,11 +558,10 @@ class OpencodeSource(AgentSource):
         state, detail = fold.derive(now, _ms(row["time_compacting"]))
         if not alive:
             state, detail = dead_detail(age)
-        elif key in busy_children and state in ("idle", "starting"):
+        elif subagents and state in ("idle", "starting"):
             # The parent's own stream ended at idle, but its subagents are still
             # working — that is "子代理运行中", not "空闲待输入".
-            n = busy_children[key]
-            state, detail = "subagent", i18n.t("detail_subagents", n=n)
+            state, detail = "subagent", i18n.t("detail_subagents", n=subagents)
 
         turn_count = conn.execute(_TURN_COUNT, (key,)).fetchone()[0]
         tasks_done, tasks_total, current_task = fold.tasks()

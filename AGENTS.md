@@ -174,6 +174,9 @@ UI 不认识任何 CLI 特有的字段；适配器不认识 tkinter。
   活动全在子会话自己的记录里；按 `parent_id` 统计带 claim 的子会话，父会话 `idle`/`starting` 且有活跃子会话就翻成 `subagent`（青色点，
   别和 `idle` 的绿撞色，否则远看会误判为空闲）。子代理跑完 claim 清空但 `time_updated` 还要过 `live_minutes` 才过期——
   用新鲜度会把结束的子代理一直算成活跃，状态卡在「子代理运行中」下不来（用户报过这个）；父会话才需要新鲜度覆盖空闲间隙，子代理没有「开着等输入」的空档。
+  **父会话自己那一行派发完任务就不再更新**：它最后写的是派发那一轮的 `idle`，之后全库动静都在子会话里，所以父会话的「最后活动」和存活
+  都要由活跃子会话顶上来（`_live_children`，僵尸 claim 仍按 `max_claim_minutes` 过期）。不这样做，父会话过了 `live_minutes` 就被判已退出，
+  `recent_dead_minutes` 一过整张卡消失，用户看到的就是「子agent还在跑，会话显示空闲待输入」；`_claim` 也要用同一份判定，否则卡片能显示却点不动。
 - **opencode 库里没有任何 pid**，控制台标题又恒为 `'OpenCode'`（改名的是 tab，不是控制台），
   所以只能拿 `pid.cwd_of(candidate)`（读 PEB）等于 `session_v2.directory` 来认窗口；`opencode serve` 没有控制台，天然被排除。
    **TUI 进程往往只「间接」持有控制台**：它在 Windows Terminal 的 pseudoconsole 里被 shell 拉起，`AttachConsole(tui_pid)`
