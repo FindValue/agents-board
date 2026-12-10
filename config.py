@@ -50,6 +50,22 @@ DEFAULTS: dict = {
     "topmost": True,
     # Clicking a card raises the terminal / editor window that hosts that session
     "click_to_focus": True,
+    # Network push on two transitions: a finished turn (busy -> idle) and a session
+    # that starts needing the user (asking / awaiting / error). Each channel is a
+    # request recipe: {"type": "wecom"|"telegram"|"line"|"form"|"json", "name", "url",
+    # "secret", "chat_id", "fields": {...}, "headers": {...}, "enabled": bool}. form/json
+    # fields may use {msg}; "enabled": false keeps a channel configured but paused; empty
+    # list disables HTTP push.
+    "notify_awaiting": True,
+    "notify_channels": [],
+    # SMTP email; leave host empty to disable. Port 465 = implicit TLS, else STARTTLS.
+    "notify_email_host": "",
+    "notify_email_port": 465,
+    "notify_email_user": "",
+    "notify_email_password": "",
+    "notify_email_from": "",
+    # Comma-separated recipients.
+    "notify_email_to": "",
 }
 
 _GEOMETRY_KEYS = ("x", "y", "width", "height")

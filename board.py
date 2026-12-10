@@ -22,8 +22,16 @@ import tkinter.font as tkfont
 
 import config
 import sources
-from core import i18n, winui
-from core.state import AgentSession, clip, fmt_age, fmt_duration, state_color, state_label
+from core import i18n, push, winui
+from core.state import STATE_META, AgentSession, clip, fmt_age, fmt_duration, state_attention, state_color, state_label
+
+# States where the agent is actively working; leaving one for "idle" means the turn
+# finished. Derived from STATE_META so the vocabulary still lives in one place.
+WORKING_STATES = frozenset(
+    state
+    for state, (_label, _color, attention) in STATE_META.items()
+    if not attention and state not in ("idle", "starting")
+)
 
 PANEL = "#0e1216"
 HEADER = "#141a21"
@@ -223,6 +231,13 @@ class Board:
         self._auto_height = True
         self._held: tuple[str, float] = ("", 0.0)
         self._drag: tuple | None = None
+        # True while a child window (settings dialog) is open. The poll loop skips
+        # bring_top during that time, otherwise BringWindowToTop steals the dialog's focus.
+        self._dialog_open = False
+        # Previous state per session key, so a push fires only on a real state change
+        # (busy -> idle "finished", or entering a needs-you state), not every poll. None
+        # until the first scan is recorded, which keeps startup from blasting old sessions.
+        self._prev: dict[str, str] | None = None
 
         self._build()
         self._place_initial()
@@ -325,12 +340,14 @@ class Board:
             "auto": tk.BooleanVar(master=self.root, value=self._auto_height),
             "idle": tk.DoubleVar(master=self.root, value=self._idle_alpha),
             "jump": tk.BooleanVar(master=self.root, value=bool(self.settings["click_to_focus"])),
+            "notify": tk.BooleanVar(master=self.root, value=bool(self.settings["notify_awaiting"])),
         }
         flags = (
             ("pin", "menu_pin"),
             ("auto", "menu_auto"),
             ("dead", "menu_dead"),
             ("jump", "menu_jump"),
+            ("notify", "menu_notify"),
         )
         # 勾选态在深色菜单上是一块看不清的选中条：开关状态写在 accelerator 列的圆点里。
         # Tk 把 cascade 箭头也当 accelerator 计宽（tkWinMenu.c GetMenuAccelGeometry），
@@ -377,6 +394,7 @@ class Board:
         menu.add_cascade(label=i18n.t("menu_language"), menu=lang_menu)
         menu.add_separator()
         menu.add_command(label=i18n.t("menu_refresh"), command=self._poll)
+        menu.add_command(label=i18n.t("menu_settings"), command=self._open_notify_settings)
         menu.add_command(label=i18n.t("menu_copy_cwd"), command=self._copy_cwd)
         menu.add_separator()
         menu.add_command(label=i18n.t("menu_restart"), command=self._restart)
@@ -391,6 +409,10 @@ class Board:
             self.menu.tk_popup(event.x_root, event.y_root)
         finally:
             self._menu_open = False
+            if self._dialog_open:
+                # A menu command opened a window (settings dialog); leave that window in
+                # charge of the stacking instead of pulling the board forward.
+                return
             if self.root.winfo_exists():
                 pinned = bool(self.settings["topmost"])
                 self.root.attributes("-topmost", pinned)
@@ -420,6 +442,9 @@ class Board:
 
     def _apply_jump(self) -> None:
         self.settings["click_to_focus"] = self._vars["jump"].get()
+
+    def _apply_notify(self) -> None:
+        self.settings["notify_awaiting"] = self._vars["notify"].get()
 
     def _apply_flag(self, key: str) -> None:
         getattr(self, f"_apply_{key}")()
@@ -484,6 +509,307 @@ class Board:
                 self._note(i18n.t("note_copied", path=session.cwd))
                 return
         self.root.bell()
+
+    def _open_notify_settings(self) -> None:
+        self._dialog_open = True
+        channels = [dict(ch) for ch in (self.settings.get("notify_channels") or []) if isinstance(ch, dict)]
+        dlg = tk.Toplevel(self.root)
+        dlg.title(i18n.t("notify_settings_title"))
+        dlg.configure(bg=PANEL)
+        dlg.transient(self.root)
+        dlg.attributes("-topmost", True)
+        dlg.bind("<Destroy>", lambda event: setattr(self, "_dialog_open", False) if event.widget is dlg else None)
+        dlg.resizable(False, False)
+
+        body = tk.Frame(dlg, bg=PANEL, padx=16, pady=14)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+
+        def label(text: str, row: int) -> None:
+            tk.Label(body, text=text, bg=PANEL, fg=DIM, anchor="w").grid(
+                row=row, column=0, sticky="w", pady=(4, 0)
+            )
+
+        def entry(var: tk.StringVar, row: int, show: str = "") -> None:
+            tk.Entry(
+                body, textvariable=var, show=show, bg=HEADER, fg=TEXT,
+                insertbackground=TEXT, relief="flat", width=46,
+            ).grid(row=row, column=1, sticky="we", padx=(12, 0), pady=(4, 0), ipady=3)
+
+        enabled = tk.BooleanVar(master=dlg, value=bool(self.settings["notify_awaiting"]))
+        tk.Checkbutton(
+            body, text=i18n.t("notify_field_enabled"), variable=enabled,
+            bg=PANEL, fg=TEXT, activebackground=PANEL, activeforeground=TEXT,
+            selectcolor=HEADER, anchor="w", bd=0, highlightthickness=0,
+        ).grid(row=0, column=0, columnspan=2, sticky="w")
+
+        tk.Label(body, text=i18n.t("section_channels"), bg=PANEL, fg=TEXT, anchor="w").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(12, 2)
+        )
+        listwrap = tk.Frame(body, bg=PANEL)
+        listwrap.grid(row=2, column=0, columnspan=2, sticky="we")
+        listwrap.columnconfigure(0, weight=1)
+        listbox = tk.Listbox(
+            listwrap, height=4, width=46, bg=HEADER, fg=TEXT, selectbackground=LINE,
+            selectforeground=TEXT, relief="flat", highlightthickness=0, activestyle="none",
+        )
+        listbox.grid(row=0, column=0, sticky="we")
+        side = tk.Frame(listwrap, bg=PANEL)
+        side.grid(row=0, column=1, sticky="ns", padx=(8, 0))
+        channel_enabled = tk.BooleanVar(master=dlg, value=True)
+        tk.Checkbutton(
+            side, text=i18n.t("field_channel_enabled"), variable=channel_enabled,
+            bg=PANEL, fg=TEXT, activebackground=PANEL, activeforeground=TEXT,
+            selectcolor=HEADER, anchor="w", bd=0, highlightthickness=0,
+        ).pack(fill="x", pady=(0, 6))
+        for text, command in ((i18n.t("channel_add"), lambda: add()), (i18n.t("channel_remove"), lambda: remove())):
+            tk.Button(
+                side, text=text, command=command, bg=HEADER, fg=TEXT,
+                activebackground=LINE, activeforeground=TEXT, relief="flat", bd=0, padx=10, pady=2,
+            ).pack(fill="x", pady=(0, 6))
+
+        kinds = ("wecom", "telegram", "line", "form", "json")
+        label_of = {kind: i18n.t(f"notify_type_{kind}") for kind in kinds}
+        kind_of = {text: kind for kind, text in label_of.items()}
+
+        name_var = tk.StringVar(master=dlg)
+        label(i18n.t("field_name"), 3)
+        entry(name_var, 3)
+
+        type_var = tk.StringVar(master=dlg)
+        label(i18n.t("field_type"), 4)
+        type_menu = tk.OptionMenu(body, type_var, *[label_of[kind] for kind in kinds])
+        type_menu.configure(
+            bg=HEADER, fg=TEXT, activebackground=LINE, activeforeground=TEXT,
+            relief="flat", highlightthickness=0, anchor="w",
+        )
+        type_menu["menu"].configure(bg=PANEL, fg=TEXT, activebackground=HEADER, activeforeground=TEXT)
+        type_menu.grid(row=4, column=1, sticky="we", padx=(12, 0), pady=(4, 0))
+
+        url_var = tk.StringVar(master=dlg)
+        label(i18n.t("field_url"), 5)
+        entry(url_var, 5)
+        secret_var = tk.StringVar(master=dlg)
+        label(i18n.t("field_secret"), 6)
+        entry(secret_var, 6)
+        chatid_var = tk.StringVar(master=dlg)
+        label(i18n.t("field_chat_id"), 7)
+        entry(chatid_var, 7)
+
+        tk.Label(body, text=i18n.t("field_fields"), bg=PANEL, fg=DIM, anchor="w").grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=(8, 2)
+        )
+        fields_text = tk.Text(
+            body, height=3, width=46, bg=HEADER, fg=TEXT, insertbackground=TEXT,
+            relief="flat", highlightthickness=0, wrap="none",
+        )
+        fields_text.grid(row=9, column=0, columnspan=2, sticky="we")
+
+        selected = {"i": None}
+
+        def fields_to_text(mapping) -> str:
+            return "\n".join(f"{k}={v}" for k, v in mapping.items()) if isinstance(mapping, dict) else ""
+
+        def text_to_fields(text: str) -> dict:
+            out = {}
+            for line in text.splitlines():
+                line = line.strip()
+                if line and "=" in line:
+                    key, value = line.split("=", 1)
+                    if key.strip():
+                        out[key.strip()] = value.strip()
+            return out
+
+        def channel_title(channel: dict) -> str:
+            kind = str(channel.get("type", "form"))
+            name = str(channel.get("name") or "").strip()
+            title = name or f"{label_of.get(kind, kind)}  {channel.get('url') or channel.get('chat_id') or channel.get('secret') or ''}".strip()
+            if channel.get("enabled") is False:
+                title = f"{title} · {i18n.t('channel_off')}"
+            return title
+
+        def load(index: int) -> None:
+            channel = channels[index]
+            channel_enabled.set(channel.get("enabled") is not False)
+            name_var.set(str(channel.get("name", "")))
+            type_var.set(label_of.get(str(channel.get("type", "form")), label_of["form"]))
+            url_var.set(str(channel.get("url", "")))
+            secret_var.set(str(channel.get("secret", "")))
+            chatid_var.set(str(channel.get("chat_id", "")))
+            fields_text.delete("1.0", "end")
+            fields_text.insert("1.0", fields_to_text(channel.get("fields")))
+
+        def refresh(select=None) -> None:
+            listbox.delete(0, "end")
+            for channel in channels:
+                listbox.insert("end", channel_title(channel))
+            if select is not None and 0 <= select < len(channels):
+                listbox.selection_clear(0, "end")
+                listbox.selection_set(select)
+                listbox.activate(select)
+                listbox.see(select)
+
+        def commit() -> None:
+            index = selected["i"]
+            if index is None or not (0 <= index < len(channels)):
+                return
+            channel = {"type": kind_of.get(type_var.get(), "form")}
+            if name_var.get().strip():
+                channel["name"] = name_var.get().strip()
+            if url_var.get().strip():
+                channel["url"] = url_var.get().strip()
+            if secret_var.get().strip():
+                channel["secret"] = secret_var.get().strip()
+            if chatid_var.get().strip():
+                channel["chat_id"] = chatid_var.get().strip()
+            fields = text_to_fields(fields_text.get("1.0", "end-1c"))
+            if fields:
+                channel["fields"] = fields
+            headers = channels[index].get("headers")
+            if isinstance(headers, dict) and headers:
+                channel["headers"] = headers
+            if channel_enabled.get():
+                channel.pop("enabled", None)
+            else:
+                channel["enabled"] = False
+            channels[index] = channel
+            listbox.delete(index)
+            listbox.insert(index, channel_title(channel))
+            listbox.selection_set(index)
+
+        def on_select(_event=None) -> None:
+            picked = listbox.curselection()
+            if not picked or picked[0] == selected["i"]:
+                return
+            commit()
+            selected["i"] = picked[0]
+            load(selected["i"])
+
+        def add() -> None:
+            commit()
+            channels.append({"type": "form", "fields": {"msg": "{msg}"}})
+            selected["i"] = len(channels) - 1
+            refresh(selected["i"])
+            load(selected["i"])
+
+        def remove() -> None:
+            index = selected["i"]
+            if index is None or not (0 <= index < len(channels)):
+                return
+            commit()
+            del channels[index]
+            selected["i"] = None
+            if channels:
+                selected["i"] = min(index, len(channels) - 1)
+                refresh(selected["i"])
+                load(selected["i"])
+            else:
+                refresh()
+                channel_enabled.set(True)
+                name_var.set("")
+                type_var.set(label_of["form"])
+                url_var.set("")
+                secret_var.set("")
+                chatid_var.set("")
+                fields_text.delete("1.0", "end")
+
+        listbox.bind("<<ListboxSelect>>", on_select)
+
+        tk.Label(body, text=i18n.t("section_email"), bg=PANEL, fg=TEXT, anchor="w").grid(
+            row=10, column=0, columnspan=2, sticky="w", pady=(12, 0)
+        )
+        host = tk.StringVar(master=dlg, value=str(self.settings["notify_email_host"]))
+        port = tk.StringVar(master=dlg, value=str(self.settings["notify_email_port"]))
+        user = tk.StringVar(master=dlg, value=str(self.settings["notify_email_user"]))
+        password = tk.StringVar(master=dlg, value=str(self.settings["notify_email_password"]))
+        sender = tk.StringVar(master=dlg, value=str(self.settings["notify_email_from"]))
+        recipients = tk.StringVar(master=dlg, value=str(self.settings["notify_email_to"]))
+
+        def pair(row: int, text_a: str, var_a: tk.StringVar, text_b: str, var_b: tk.StringVar, show_b: str = "") -> None:
+            frame = tk.Frame(body, bg=PANEL)
+            frame.grid(row=row, column=0, columnspan=2, sticky="we", pady=(4, 0))
+            frame.columnconfigure(1, weight=1)
+            frame.columnconfigure(3, weight=1)
+            tk.Label(frame, text=text_a, bg=PANEL, fg=DIM).grid(row=0, column=0, sticky="w")
+            tk.Entry(frame, textvariable=var_a, bg=HEADER, fg=TEXT, insertbackground=TEXT, relief="flat", width=18).grid(
+                row=0, column=1, sticky="we", padx=(8, 12), ipady=3
+            )
+            tk.Label(frame, text=text_b, bg=PANEL, fg=DIM).grid(row=0, column=2, sticky="w")
+            tk.Entry(frame, textvariable=var_b, show=show_b, bg=HEADER, fg=TEXT, insertbackground=TEXT, relief="flat", width=18).grid(
+                row=0, column=3, sticky="we", padx=(8, 0), ipady=3
+            )
+
+        def single(row: int, text: str, var: tk.StringVar) -> None:
+            frame = tk.Frame(body, bg=PANEL)
+            frame.grid(row=row, column=0, columnspan=2, sticky="we", pady=(4, 0))
+            frame.columnconfigure(1, weight=1)
+            tk.Label(frame, text=text, bg=PANEL, fg=DIM).grid(row=0, column=0, sticky="w")
+            tk.Entry(frame, textvariable=var, bg=HEADER, fg=TEXT, insertbackground=TEXT, relief="flat", width=18).grid(
+                row=0, column=1, sticky="we", padx=(8, 0), ipady=3
+            )
+
+        pair(11, i18n.t("notify_field_email_host"), host, i18n.t("notify_field_email_port"), port)
+        pair(12, i18n.t("notify_field_email_user"), user, i18n.t("notify_field_email_password"), password, show_b="*")
+        single(13, i18n.t("notify_field_email_from"), sender)
+        single(14, i18n.t("notify_field_email_to"), recipients)
+
+        def apply() -> None:
+            commit()
+            self.settings["notify_awaiting"] = bool(enabled.get())
+            self.settings["notify_channels"] = channels
+            self.settings["notify_email_host"] = host.get().strip()
+            try:
+                self.settings["notify_email_port"] = int(port.get())
+            except ValueError:
+                self.settings["notify_email_port"] = 465
+            self.settings["notify_email_user"] = user.get().strip()
+            self.settings["notify_email_password"] = password.get()
+            self.settings["notify_email_from"] = sender.get().strip()
+            self.settings["notify_email_to"] = recipients.get().strip()
+            config.save()
+
+        def test() -> None:
+            apply()
+            errors = push.send_now(
+                i18n.t("notify_title", project=i18n.t("app_title")), i18n.t("notify_test_body")
+            )
+            if errors:
+                self._note(i18n.t("note_test_failed", error=clip("; ".join(errors), 120)))
+            else:
+                self._note(i18n.t("note_test_sent"))
+
+        def save() -> None:
+            apply()
+            dlg.destroy()
+
+        buttons = tk.Frame(body, bg=PANEL)
+        buttons.grid(row=15, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        for text, command in (
+            (i18n.t("btn_test"), test),
+            (i18n.t("btn_cancel"), dlg.destroy),
+            (i18n.t("btn_save"), save),
+        ):
+            tk.Button(
+                buttons, text=text, command=command, bg=HEADER, fg=TEXT,
+                activebackground=LINE, activeforeground=TEXT, relief="flat", bd=0,
+                padx=12, pady=4,
+            ).pack(side="left", padx=(8, 0))
+
+        if channels:
+            refresh(0)
+            selected["i"] = 0
+            load(0)
+        else:
+            type_var.set(label_of["form"])
+            refresh()
+
+        dlg.update_idletasks()
+        width = dlg.winfo_reqwidth()
+        height = dlg.winfo_reqheight()
+        x = max(0, (dlg.winfo_screenwidth() - width) // 2)
+        y = max(0, (dlg.winfo_screenheight() - height) // 2)
+        dlg.geometry(f"+{x}+{y}")
+        dlg.lift()
 
     def _restart(self) -> None:
         """Respawn the board detached so it outlives this process, then tear down."""
@@ -579,13 +905,49 @@ class Board:
             self.sessions = sources.scan_all()
         finally:
             self._scan_ms = (time.perf_counter() - started) * 1000
+        self._announce()
         self._render()
         # topmost only beats non-topmost windows; another window already in the
         # topmost layer (a session's host window, a terminal) can sit above it.
-        # Bring the HUD to the front on every scan so it stays in the very front.
-        if not self._menu_open:
+        # Bring the HUD to the front on every scan so it stays in the very front —
+        # except while the menu or a child dialog is open, whose focus we must not steal.
+        if not self._menu_open and not self._dialog_open:
             winui.bring_top(self.root)
         self.root.after(int(self.settings["poll_interval_ms"]), self._poll)
+
+    def _announce(self) -> None:
+        """Push once per transition: a finished turn (busy -> idle), or a session that
+        starts needing the user (asking / awaiting / error)."""
+        current = {session.key: session.state for session in self.sessions}
+        if self._prev is None:
+            self._prev = current
+            return
+        alerts: list[tuple[AgentSession, str]] = []
+        for session in self.sessions:
+            if not session.alive:
+                continue
+            previous = self._prev.get(session.key)
+            if previous is not None:
+                if session.state == previous:
+                    continue
+                if session.attention and not state_attention(previous):
+                    alerts.append((session, "attention"))
+                elif session.state == "idle" and previous in WORKING_STATES:
+                    alerts.append((session, "done"))
+            elif session.attention:
+                alerts.append((session, "attention"))
+        self._prev = current
+        if not self.settings["notify_awaiting"]:
+            return
+        for session, kind in alerts:
+            title = i18n.t(
+                "notify_title_done" if kind == "done" else "notify_title",
+                project=session.project or session.key,
+            )
+            body = i18n.t(
+                "notify_body", state=state_label(session.state), detail=session.detail or session.prompt
+            )
+            push.send(title, clip(body, 180))
 
     # -- rendering -----------------------------------------------------------
 
