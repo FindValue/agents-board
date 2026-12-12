@@ -104,10 +104,14 @@ UI 不认识任何 CLI 特有的字段；适配器不认识 tkinter。
   `in_turn = bool(active_turns)`，别退回单标记；桌面版日志里也没有 `model.request.started`，
   模型请求阶段只有 `loop.iteration.started` / `loop.iteration.finished`，靠 `in_turn` 覆盖安静期。
   但 `active_turns` 只能收**用户回合**：`turn.started` 带 `data.is_subagent: true` 的是 `memory-fork` /
-  `skill-evolution-fork` 这些后台 fork，它们也有自己的 `turn_id` 和 `turn.finished`，却没有
-  `input.prompt.received`。照单全收会让用户回合已 `turn.finished` 后卡片还挂在「请求模型中」
-  直到 fork 跑完（实测 2 分钟）。用 `is_subagent` 把它们挡在 `active_turns` 外，它们的 finish
-  自然变成 no-op。`hook.started`/`hook.finished` 同样不成对（实测 923 vs 918），回合结束后的
+  `skill-evolution-fork` 这些后台 fork 和 `Agent` 工具拉起的后台子代理，它们也有自己的 `turn_id` 和
+  `turn.finished`，却没有 `input.prompt.received`。照单全收会让用户回合已 `turn.finished` 后卡片还挂在
+  「请求模型中」直到 fork 跑完（实测 2 分钟）。用 `is_subagent` 把它们挡在 `active_turns` 外，另按
+  `turn_id` 计数进 `sub_turns`（同一个 id 会同时跑多个子代理，实测 7 个 `Agent` 调用共用会话 id，别用 set），
+  `derive()` 在用户回合空闲时返回 `subagent` —— 父回合把活派完就不再写自己的记录，不这样做卡片会一直
+  「空闲待输入」而子代理明明还在跑。子代理的 `turn.finished` 同样不许清父回合的 pending 工具/统计，否则
+  安静期又落回 `idle`；旧版 CLI 里子代理与用户回合共用 `turn_id`，所以 finish 要先看 `turn_id in active_turns`。
+  `hook.started`/`hook.finished` 同样不成对（实测 923 vs 918），回合结束后的
   SessionEnd 钩子还会在 `turn.finished` 清零后继续加计数，让待输入状态显示「运行钩子」；
   `hook` 状态必须再过 `in_turn` 这道闸，别让它盖过 `idle`。
 - **VS Code 会话的身份不能从 events 日志里取**：`~/.copilot/session-state/<id>/events.jsonl` 动辄几十 MB，

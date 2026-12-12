@@ -117,6 +117,7 @@ class SegmentStream:
         self.last_ts = 0.0
         self.last_type = ""
         self.active_turns: set[str] = set()
+        self.sub_turns: dict[str, int] = {}
         self.turn_failure = ""
         self.last_error = ""
         self.turn_stats = ""
@@ -145,13 +146,17 @@ class SegmentStream:
         elif kind == "turn.started":
             self.turns += 1
             self.model = data.get("model") or self.model
-            self.turn_failure = ""
-            self.turn_stats = ""
-            self.retry = None
-            # Forks (memory/skill-evolution) run their own turns alongside the user's
-            # and are marked is_subagent; they must not keep the card in "model" after
-            # the real turn has finished. Their own turn.finished is a no-op for us.
-            if not data.get("is_subagent"):
+            # Forks (memory/skill-evolution) and Agent-tool subagents run their own
+            # turns alongside the user's and are marked is_subagent; they must not
+            # keep the card in "model" after the real turn has finished, nor wipe its
+            # "last turn" stats. Several subagents can share one turn id, so they are
+            # counted instead of put in active_turns.
+            if data.get("is_subagent"):
+                self.sub_turns[turn_id] = self.sub_turns.get(turn_id, 0) + 1
+            else:
+                self.turn_failure = ""
+                self.turn_stats = ""
+                self.retry = None
                 self.active_turns.add(turn_id)
         elif kind == "model.request.started":
             self.request = (int(data.get("request_index") or 1), ts)
@@ -240,6 +245,25 @@ class SegmentStream:
                 if isinstance(path, str):
                     self.transcript = path
         elif kind == "turn.finished":
+            remaining = self.sub_turns.get(turn_id, 0) - 1
+            if remaining >= 0:
+                if remaining:
+                    self.sub_turns[turn_id] = remaining
+                else:
+                    self.sub_turns.pop(turn_id, None)
+            # A subagent/forks turn finishing says nothing about the user's turn: it
+            # must not wipe the parent's pending tools or overwrite its "last turn".
+            # An id that is also a live user turn (older CLI versions reuse it) keeps
+            # the normal handling.
+            if remaining >= 0 and turn_id not in self.active_turns:
+                if not self.sub_turns and not self.active_turns:
+                    # An interrupted subagent can leave its last tool pending.
+                    self.pend_tools.clear()
+                    self.pend_perm.clear()
+                    self.pend_ask.clear()
+                    self.pend_fork.clear()
+                    self.hooks = 0
+                return
             reason = data.get("reason") or "end_turn"
             self.active_turns.discard(turn_id)
             self.request = None
@@ -298,6 +322,10 @@ class SegmentStream:
         # in-flight request read as "waiting for input".
         if self.in_turn and (self.prompt or self.turns):
             return "model", i18n.t("detail_model", age=fmt_age(now - self.last_ts))
+        # The parent handed work to subagents and wrote nothing since; they are the
+        # session's only activity, so "waiting for input" would be a lie.
+        if self.sub_turns:
+            return "subagent", i18n.t("detail_subagents", n=sum(self.sub_turns.values()))
         if self.turn_stats:
             return "idle", i18n.t("detail_prev", stats=self.turn_stats, age=fmt_age(now - self.last_ts))
         if self.last_error and now - self.last_ts < 120:
@@ -307,7 +335,14 @@ class SegmentStream:
         return "starting", i18n.t("detail_starting")
 
     def has_progress(self) -> bool:
-        return bool(self.turns or self.prompt or self.turn_stats or self.pend_tools or self.pend_perm)
+        return bool(
+            self.turns
+            or self.prompt
+            or self.turn_stats
+            or self.pend_tools
+            or self.pend_perm
+            or self.sub_turns
+        )
 
 
 class TranscriptFeed:
